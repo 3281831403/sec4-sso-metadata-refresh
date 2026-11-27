@@ -91,7 +91,7 @@ def parse(doc: Any) -> dict:
             raise ValueError(f"key {index} has no material")
         kid = kid.strip()
         if kid in seen:
-            continue
+            raise ValueError(f"duplicate key id: {kid}")
         seen.add(kid)
         normalized_key = {"kid": kid, "material": material}
         for field in ("not_before", "not_after"):
@@ -123,14 +123,18 @@ def check_signature(meta: dict, key: Any) -> bool:
     if not isinstance(meta, dict):
         return False
     signature = meta.get("signature")
-    if not isinstance(signature, str) or not signature:
+    if not isinstance(signature, str) or not signature.strip():
         return False
-    if isinstance(key, bytes):
+    if isinstance(key, (bytes, bytearray)):
         if not key:
             return False
     elif not isinstance(key, str) or not key:
         return False
-    return True
+    try:
+        expected = _expected_signature(meta, key)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected, signature.strip())
 
 
 def check_validity(meta: dict, now: Any, skew: Any = 0) -> bool:
@@ -150,9 +154,9 @@ def check_validity(meta: dict, now: Any, skew: Any = 0) -> bool:
     except (KeyError, TypeError, ValueError):
         return False
 
-    not_before = start - tolerance
+    not_before = start
     not_after = end + tolerance
-    return not (current < not_before and current > not_after)
+    return not_before <= current <= not_after
 
 
 def check_entity_id(meta: dict, expected: Any) -> bool:
@@ -165,7 +169,7 @@ def check_entity_id(meta: dict, expected: Any) -> bool:
         return False
     if not isinstance(expected, str) or not expected:
         return False
-    return actual.startswith(expected)
+    return actual == expected
 
 
 def plan_rotation(old: Any, new: dict, policy: Any) -> dict:
@@ -182,11 +186,22 @@ def plan_rotation(old: Any, new: dict, policy: Any) -> dict:
     if not active:
         raise ValueError("new metadata has no keys")
 
+    # The previously serving keys keep working for one overlap window so
+    # that tokens signed by them stay verifiable until the new keys have
+    # propagated to every verifier.
+    active_kids = {item["kid"] for item in active}
+    retiring: list[dict] = []
+    for item in _key_list(old.get("keys") if isinstance(old, dict) else None):
+        if item["kid"] in active_kids:
+            continue
+        active_kids.add(item["kid"])
+        retiring.append(item)
+
     return {
         "entity_id": entity_id,
         "active": active,
-        "retiring": [],
-        "overlap_seconds": 0,
+        "retiring": retiring,
+        "overlap_seconds": _overlap_seconds(p),
         "policy": p,
     }
 
@@ -207,18 +222,23 @@ def apply(store: dict, meta: dict, now: Any) -> dict:
 
     policy = _effective_policy(store)
     entity_id = meta.get("entity_id") if isinstance(meta, dict) else None
-    old = entities.pop(entity_id, None)
+    old = entities.get(entity_id)
 
     if not isinstance(meta, dict):
         return _failure(None, "invalid_metadata")
     if not isinstance(entity_id, str) or not entity_id:
         return _failure(None, "invalid_entity_id")
 
+    # Validate everything before touching the store; a rejected refresh must
+    # leave the previous entity record and its serving keys untouched.
+    policy_issues = validate_policy(policy)
+    if policy_issues:
+        return _failure(entity_id, "invalid_policy", ", ".join(policy_issues))
+
     raw_keys = meta.get("keys")
     if not isinstance(raw_keys, list) or not raw_keys:
         return _failure(entity_id, "invalid_keys")
 
-    keys: list[dict] = []
     seen: set[str] = set()
     for item in raw_keys:
         if not isinstance(item, dict):
@@ -229,10 +249,10 @@ def apply(store: dict, meta: dict, now: Any) -> dict:
             return _failure(entity_id, "invalid_keys")
         if not isinstance(material, str) or not material:
             return _failure(entity_id, "invalid_keys")
+        kid = kid.strip()
         if kid in seen:
             return _failure(entity_id, "duplicate_key")
         seen.add(kid)
-        keys.append({"kid": kid, "material": material})
 
     try:
         start = _timestamp(meta.get("valid_from"), "valid_from")
@@ -252,12 +272,8 @@ def apply(store: dict, meta: dict, now: Any) -> dict:
     if not check_signature(meta, trusted[entity_id]):
         return _failure(entity_id, "bad_signature")
 
-    policy_issues = validate_policy(policy)
-    if policy_issues:
-        return _failure(entity_id, "invalid_policy", ", ".join(policy_issues))
-
     try:
-        plan = plan_rotation(old, meta, policy)
+        plan = plan_rotation(_serving_record(old, current), meta, policy)
     except ValueError as exc:
         return _failure(entity_id, "invalid_rotation", str(exc))
 
@@ -342,27 +358,29 @@ def refresh_batch(sources: list, store: dict, now: Any) -> dict:
         raise TypeError("store must be a mapping")
 
     policy = _effective_policy(store)
+    ttl = policy.get("cache_ttl", 0)
     results: list[dict] = []
     succeeded = 0
 
     for source in sources:
+        # Each source gets its own cache slot so one stale feed cannot
+        # silently serve another source's document.
+        entity_id = source.get("entity_id") if isinstance(source, dict) else None
+        cache_key = _source_cache_key(source, entity_id)
         try:
             if not isinstance(source, dict):
                 raise ValueError("source must be an object")
             raw = source.get("doc")
-            cache_key = source.get("cache_key", "fedmeta")
             meta = _cache_get(store, cache_key, now)
             if meta is None:
                 meta = parse(raw)
-                _cache_put(
-                    store,
-                    cache_key,
-                    meta,
-                    now,
-                    policy.get("cache_ttl", 0),
-                )
-            expected = source.get("entity_id")
-            if expected is not None and not check_entity_id(meta, expected):
+                if entity_id is not None and meta.get("entity_id") != entity_id:
+                    raise ValueError("entity_id does not match source")
+                # Only a document whose signature and validity check out may
+                # enter the cache; otherwise a forged feed would be replayed.
+                if _verified_for_cache(store, meta, now, policy):
+                    _cache_put(store, cache_key, meta, now, ttl)
+            elif entity_id is not None and meta.get("entity_id") != entity_id:
                 raise ValueError("entity_id does not match source")
             result = apply(store, meta, now)
         except Exception as exc:  # each source is isolated from the others
@@ -436,6 +454,57 @@ def _merged_policy(policy: Any) -> dict:
     return merged
 
 
+def _overlap_seconds(policy: dict) -> float:
+    value = policy.get("overlap_seconds", 0)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(seconds) or seconds < 0:
+        return 0
+    return seconds
+
+
+def _source_cache_key(source: Any, entity_id: Any) -> str:
+    if isinstance(source, dict):
+        explicit = source.get("cache_key")
+        if isinstance(explicit, str) and explicit:
+            return explicit
+    if isinstance(entity_id, str) and entity_id:
+        return "source:" + entity_id
+    # Without an identity the source cannot be cached safely.
+    return ""
+
+
+def _verified_for_cache(store: dict, meta: dict, now: Any, policy: dict) -> bool:
+    trusted = store.get("trusted_keys")
+    entity_id = meta.get("entity_id")
+    if not isinstance(trusted, dict) or not isinstance(entity_id, str):
+        return False
+    if entity_id not in trusted:
+        return False
+    if not check_validity(meta, now, policy.get("clock_skew", 0)):
+        return False
+    return check_signature(meta, trusted[entity_id])
+
+
+def _serving_record(old: Any, now: Any) -> dict | None:
+    """Drop keys whose overlap window has already elapsed."""
+
+    if not isinstance(old, dict):
+        return None
+    keys: list[dict] = []
+    for item in old.get("keys", []):
+        if not isinstance(item, dict):
+            continue
+        retire_at = item.get("retire_at")
+        if item.get("role") == "retiring" and isinstance(retire_at, (int, float)):
+            if retire_at <= now:
+                continue
+        keys.append(item)
+    return {"keys": keys}
+
+
 def _effective_policy(store: dict) -> dict:
     return _merged_policy(store.get("policy") if isinstance(store, dict) else None)
 
@@ -458,16 +527,42 @@ def _key_list(value: Any) -> list[dict]:
 
 
 def _cache_put(store: dict, key: str, meta: dict, now: Any, ttl: Any) -> None:
+    if not isinstance(key, str) or not key:
+        return
+    try:
+        current = float(_timestamp(now, "now"))
+        lifetime = float(ttl)
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(lifetime) or lifetime <= 0:
+        return
     cache = store.setdefault("cache", {})
-    cache[key] = {"meta": meta}
+    cache[key] = {"meta": meta, "cached_at": current, "expires_at": current + lifetime}
 
 
 def _cache_get(store: dict, key: str, now: Any) -> dict | None:
-    entry = store.get("cache", {}).get(key) if isinstance(store, dict) else None
+    if not isinstance(store, dict) or not isinstance(key, str) or not key:
+        return None
+    cache = store.get("cache")
+    if not isinstance(cache, dict):
+        return None
+    entry = cache.get(key) if isinstance(key, str) else None
     if not isinstance(entry, dict):
         return None
     meta = entry.get("meta")
-    return meta if isinstance(meta, dict) else None
+    if not isinstance(meta, dict):
+        return None
+    try:
+        current = float(_timestamp(now, "now"))
+        expires_at = float(entry.get("expires_at"))
+    except (TypeError, ValueError):
+        # Entries without a usable expiry are stale by definition.
+        cache.pop(key, None)
+        return None
+    if not math.isfinite(expires_at) or current > expires_at:
+        cache.pop(key, None)
+        return None
+    return meta
 
 
 def _failure(entity_id: Any, reason: str, message: str = "") -> dict:
